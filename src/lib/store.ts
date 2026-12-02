@@ -10,7 +10,70 @@ export interface Item {
 export interface ItemDetail extends Item { body: string; tags: string[] }
 
 export const db = new RpcClient(new Worker(new URL('../workers/db.worker.ts', import.meta.url), { type: 'module' }));
-export const ml = new RpcClient(new Worker(new URL('../workers/ml.worker.ts', import.meta.url), { type: 'module' }));
+/**
+ * The ML worker comes in two builds, one per ONNX Runtime WebGPU engine. We start on the
+ * newest engine and, the first time it fails on this device, switch to the mature JSEP one
+ * (which itself drops to WASM if WebGPU fails there too) and retry the call. The switch is
+ * remembered per ORT version, so a newer ORT release gets tried again.
+ */
+type MlEngine = 'native' | 'jsep';
+const SKIP_NATIVE = '0cloud.skipNativeWebGPU';
+const ENGINE_ERROR = /^(ENGINE_FAILED|ENGINE_RESTART)/;
+
+class MlClient {
+  engine: MlEngine;
+  private client: RpcClient;
+  private listeners: [string, (d: any) => void][] = [];
+
+  constructor() {
+    let skip = false;
+    try { skip = localStorage.getItem(SKIP_NATIVE) === __ORT_VERSION__; } catch {}
+    this.engine = !('gpu' in navigator) || skip ? 'jsep' : 'native';
+    this.client = this.spawn(this.engine);
+  }
+
+  private spawn(engine: MlEngine) {
+    const w = engine === 'native'
+      ? new Worker(new URL('../workers/ml.worker.ts', import.meta.url), { type: 'module' })
+      : new Worker(new URL('../workers/ml-jsep.worker.ts', import.meta.url), { type: 'module' });
+    const c = new RpcClient(w);
+    for (const [ev, fn] of this.listeners) c.on(ev, fn);
+    return c;
+  }
+
+  private fallBack(reason: string) {
+    console.warn('Newest WebGPU engine failed, switching to the stable one:', reason);
+    try { localStorage.setItem(SKIP_NATIVE, __ORT_VERSION__); } catch {}
+    const old = this.client;
+    this.engine = 'jsep';
+    this.client = this.spawn('jsep');
+    old.dispose('ENGINE_RESTART');
+    const detail = reason.replace(ENGINE_ERROR, '').trim();
+    for (const [ev, fn] of this.listeners) if (ev === 'device') fn({ device: 'webgpu', engine: 'jsep', reason: detail });
+  }
+
+  async call<T = any>(method: string, args?: any, transfer: Transferable[] = []): Promise<T> {
+    for (;;) {
+      const c = this.client;
+      try {
+        return await c.call<T>(method, args, transfer);
+      } catch (err: any) {
+        const msg = String(err?.message ?? err);
+        if (!ENGINE_ERROR.test(msg)) throw err;
+        if (c === this.client && this.engine === 'native') this.fallBack(msg);
+        else if (c === this.client) throw new Error(msg.replace(ENGINE_ERROR, '').trim());
+        // The engine changed under this call: run it again on the new one.
+      }
+    }
+  }
+
+  on(event: string, fn: (data: any) => void) {
+    this.listeners.push([event, fn]);
+    this.client.on(event, fn);
+  }
+}
+
+export const ml = new MlClient();
 
 // ---- OPFS media (thumbnails/previews written by the db worker) ----
 let mediaDir: Promise<FileSystemDirectoryHandle> | null = null;

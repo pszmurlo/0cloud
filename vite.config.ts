@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { defineConfig } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
@@ -17,19 +18,38 @@ const dropOrtWasm = {
   },
 };
 
-// Transformers.js imports `onnxruntime-web/webgpu`, which is ORT's new native WebGPU EP.
-// On some Macs it silently fails to compile a compute pipeline and then throws
-// "setPipeline ... is not of type 'GPUComputePipeline'" on every image. Use ORT's
-// default build instead: its JSEP WebGPU backend is the mature one (and also does WASM).
-const ortAlias = { find: /^onnxruntime-web\/webgpu$/, replacement: 'onnxruntime-web' };
+// Two ONNX Runtime WebGPU engines ship side by side, each in its own ML worker:
+// - ml.worker.ts imports Transformers.js as is, which uses `onnxruntime-web/webgpu`: ORT's
+//   newest (native C++) WebGPU engine. It is the default.
+// - ml-jsep.worker.ts imports `@huggingface/transformers?jsep`. This plugin gives that copy
+//   ORT's default build instead, whose JSEP WebGPU engine is the mature one (and does WASM).
+// The app starts on the newest engine and switches when it fails (see lib/store.ts).
+const ortEngines = {
+  name: 'ort-engines',
+  enforce: 'pre' as const,
+  async resolveId(this: any, id: string, importer: string | undefined, opts: any) {
+    if (id === '@huggingface/transformers?jsep') {
+      const r = await this.resolve('@huggingface/transformers', importer, { ...opts, skipSelf: true });
+      return r && { ...r, id: `${r.id}?jsep` };
+    }
+    if (id === 'onnxruntime-web/webgpu' && importer?.endsWith('?jsep')) {
+      return this.resolve('onnxruntime-web', importer.slice(0, -5), { ...opts, skipSelf: true });
+    }
+    if (importer?.endsWith('?jsep') && !id.startsWith('\0')) {
+      // Any other import from the jsep copy resolves normally.
+      return this.resolve(id, importer.slice(0, -5), { ...opts, skipSelf: true });
+    }
+  },
+};
+const ortVersion = JSON.parse(readFileSync(new URL('./node_modules/onnxruntime-web/package.json', import.meta.url), 'utf8')).version;
 
 export default defineConfig({
   base: './',
-  resolve: { alias: [ortAlias] },
+  define: { __ORT_VERSION__: JSON.stringify(ortVersion) },
   server: { headers: isolationHeaders },
   preview: { headers: isolationHeaders },
   optimizeDeps: { exclude: ['@sqlite.org/sqlite-wasm', '@huggingface/transformers'] },
-  worker: { format: 'es', plugins: () => [dropOrtWasm] },
+  worker: { format: 'es', plugins: () => [ortEngines, dropOrtWasm] },
   build: { target: 'es2022', chunkSizeWarningLimit: 4000 },
   plugins: [
     dropOrtWasm,

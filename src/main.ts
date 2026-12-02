@@ -246,17 +246,24 @@ ml.on('model-progress', (p) => {
   modelShown = !done;
 });
 ml.on('device', (d) => {
-  setEngine(d.device);
-  if (d.reason) {
+  setEngine(d.device, d.engine);
+  if (!d.reason) return;
+  const el = $('#st-engine');
+  if (d.device === 'webgpu') {
+    toast('The newest WebGPU engine failed on this GPU, so the AI switched to the stable WebGPU engine.', 7000);
+    el.title += `. The newest engine failed: ${d.reason}`;
+  } else {
     toast('WebGPU failed on this device, so the AI switched to the CPU (WASM). Indexing continues, just a bit slower.', 7000);
-    $('#st-engine').title = `AI runs on your CPU. WebGPU failed: ${d.reason}`;
+    el.title += `. WebGPU failed: ${d.reason}`;
   }
 });
-function setEngine(device: string) {
+function setEngine(device: string, engine: string = ml.engine) {
   const el = $('#st-engine');
   el.textContent = device === 'webgpu' ? 'WebGPU' : 'WASM';
   el.className = `pill engine ${device}`;
-  el.title = device === 'webgpu' ? 'AI runs on your GPU' : 'AI runs on your CPU (WebGPU unavailable)';
+  el.title = device === 'webgpu'
+    ? `AI runs on your GPU (${engine === 'native' ? 'newest ONNX Runtime WebGPU engine' : 'stable ONNX Runtime WebGPU engine'})`
+    : 'AI runs on your CPU (WebGPU unavailable)';
 }
 
 function failSummary(p: Progress) {
@@ -449,7 +456,7 @@ $('#settings-btn').addEventListener('click', async () => {
     quota = `${((q.usage ?? 0) / 1e6).toFixed(0)} MB used`;
   } catch {}
   $('#engine-info').innerHTML = `
-    <dt>Inference</dt><dd>${info.device === 'webgpu' ? 'WebGPU (GPU)' : 'WebAssembly (CPU)'}</dd>
+    <dt>Inference</dt><dd>${info.device === 'webgpu' ? `WebGPU (GPU) · ${info.engine === 'native' ? 'newest' : 'stable'} ONNX Runtime engine` : 'WebAssembly (CPU)'}</dd>
     <dt>Vision model</dt><dd>MobileCLIP-S0 · Whisper tiny · Tesseract</dd>
     <dt>Database</dt><dd>SQLite WASM · ${st.persistent ? 'OPFS (persistent)' : 'memory (not persistent)'}</dd>
     <dt>Isolation</dt><dd>${crossOriginIsolated ? 'cross-origin isolated' : 'standard'}</dd>
@@ -522,7 +529,7 @@ async function boot() {
   html.dataset.view = view;
   setView(view);
   const [opened, info] = await Promise.all([db.call('open'), ml.call('init')]);
-  setEngine(info.device);
+  setEngine(info.device, info.engine);
   if (!opened.persistent) toast('This browser cannot persist the vault (no OPFS). It will reset when you close the tab.', 7000);
   try { await navigator.storage.persist?.(); } catch {}
   items = await db.call('items');
