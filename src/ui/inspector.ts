@@ -152,6 +152,7 @@ export class Inspector {
         ${d.kind === 'audio' ? `<div class="insp-audio"><audio controls preload="none"></audio><button class="btn ghost insp-load-audio">Load audio from folder</button></div>` : ''}
       </div>
       <aside class="insp-panel">
+        <div class="insp-grab" aria-hidden="true"></div>
         <div class="insp-top">
           <span class="insp-kind">${kindLabel}</span>
           <button class="icon-btn insp-close" aria-label="Close (Esc)" title="Close (Esc)">✕</button>
@@ -185,7 +186,7 @@ export class Inspector {
 
     this.el.querySelector('.insp-close')!.addEventListener('click', () => this.close());
     this.el.querySelector('.insp-backdrop')!.addEventListener('click', () => this.close());
-    // Touch: swipe sideways on the image for the previous/next item, swipe down to close.
+    // Touch: swipe sideways on the image for the previous/next item (vertical pans stay native scroll).
     const stage = this.el.querySelector<HTMLElement>('.insp-stage')!;
     let start: { x: number; y: number; t: number } | null = null;
     stage.addEventListener('pointerdown', (e) => { if (e.pointerType === 'touch' && e.isPrimary) start = { x: e.clientX, y: e.clientY, t: e.timeStamp }; });
@@ -194,15 +195,27 @@ export class Inspector {
       if (!start || !e.isPrimary) return;
       const dx = e.clientX - start.x, dy = e.clientY - start.y, fast = e.timeStamp - start.t < 600;
       start = null;
-      if (!fast) return;
-      if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+      if (fast && Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.5) {
         const n = this.opts.neighbours(d.id);
         const id = dx < 0 ? n.next : n.prev;
         if (id != null) this.swap(id);
-      } else if (dy > 80 && Math.abs(dy) > Math.abs(dx) * 1.5 && this.el.scrollTop <= 0) {
-        this.close();
       }
     });
+    // Phone sheet: drag the grab handle down to close; the sheet follows the finger.
+    const grab = this.el.querySelector<HTMLElement>('.insp-grab')!;
+    const panel = this.el.querySelector<HTMLElement>('.insp-panel')!;
+    let gy: number | null = null;
+    grab.addEventListener('pointerdown', (e) => { gy = e.clientY; grab.setPointerCapture(e.pointerId); });
+    grab.addEventListener('pointermove', (e) => { if (gy != null) panel.style.translate = `0 ${Math.max(0, e.clientY - gy)}px`; });
+    const release = (e: PointerEvent) => {
+      if (gy == null) return;
+      const dy = e.clientY - gy;
+      gy = null;
+      panel.style.translate = '';
+      if (e.type === 'pointerup' && dy > 70) this.close();
+    };
+    grab.addEventListener('pointerup', release);
+    grab.addEventListener('pointercancel', release);
     this.el.querySelectorAll<HTMLElement>('.swatch').forEach((b) => b.addEventListener('click', () => { this.close(); this.opts.onSearchColor(b.dataset.hex!); }));
     this.el.querySelectorAll<HTMLElement>('.chip').forEach((b) => b.addEventListener('click', () => { this.close(); this.opts.onSearchText(b.dataset.q!); }));
     this.el.querySelector('.copy-text')?.addEventListener('click', (e) => {

@@ -199,6 +199,7 @@ for (const c of SWATCHES) {
   const b = document.createElement('button');
   b.style.setProperty('--c', c);
   b.title = c;
+  b.setAttribute('aria-label', `Search for ${c}`);
   b.addEventListener('click', () => { setColor(c); ($('#color-pop') as any).hidePopover(); });
   cpGrid.appendChild(b);
 }

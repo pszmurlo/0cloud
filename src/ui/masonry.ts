@@ -1,6 +1,9 @@
 // Virtualized masonry grid: only tiles in (or near) the viewport exist in the DOM.
 import { mediaUrl, type Item } from '../lib/store';
 
+/** Phones in portrait, or in landscape (short + touch). Mirrors the phone media query in styles.css. */
+export const isPhone = matchMedia('(max-width: 640px), (pointer: coarse) and (max-height: 500px)');
+
 export interface MasonryOpts { onOpen: (id: number, el: HTMLElement) => void }
 
 interface Slot { x: number; y: number; w: number; h: number; item: Item; rel: number }
@@ -48,7 +51,7 @@ export class Masonry {
   private layout() {
     this.width = this.el.clientWidth;
     // Phones: 16px gutters and tighter gaps. Start below the floating bar, whatever the safe-area inset.
-    const phone = this.width < 640;
+    const phone = this.width < 640 || isPhone.matches;
     const gap = phone ? 10 : 14, pad = phone ? 16 : 24;
     const avail = Math.max(200, this.width - pad * 2);
     const cols = Math.max(2, Math.round(avail / 260));
