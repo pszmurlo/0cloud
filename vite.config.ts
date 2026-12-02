@@ -17,8 +17,15 @@ const dropOrtWasm = {
   },
 };
 
+// Transformers.js imports `onnxruntime-web/webgpu`, which is ORT's new native WebGPU EP.
+// On some Macs it silently fails to compile a compute pipeline and then throws
+// "setPipeline ... is not of type 'GPUComputePipeline'" on every image. Use ORT's
+// default build instead: its JSEP WebGPU backend is the mature one (and also does WASM).
+const ortAlias = { find: /^onnxruntime-web\/webgpu$/, replacement: 'onnxruntime-web' };
+
 export default defineConfig({
   base: './',
+  resolve: { alias: [ortAlias] },
   server: { headers: isolationHeaders },
   preview: { headers: isolationHeaders },
   optimizeDeps: { exclude: ['@sqlite.org/sqlite-wasm', '@huggingface/transformers'] },

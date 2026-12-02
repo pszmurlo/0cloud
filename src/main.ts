@@ -224,7 +224,9 @@ function clearColor() {
 $('#search-color button').addEventListener('click', () => { clearColor(); runSearch(); });
 
 // ---------------- Status / progress ----------------
-const pg = { box: $('#st-progress'), title: $('#pg-title'), detail: $('#pg-detail'), bar: $('#pg-bar') };
+const pg = { box: $('#st-progress'), title: $('#pg-title'), detail: $('#pg-detail'), bar: $('#pg-bar'), why: $('#pg-why'), close: $('#pg-close') };
+let lastErrors: { name: string; reason: string }[] = [];
+pg.close.addEventListener('click', () => { pg.box.hidden = true; });
 const modelBytes = new Map<string, { loaded: number; total: number }>();
 let modelShown = false;
 ml.on('model-progress', (p) => {
@@ -243,7 +245,13 @@ ml.on('model-progress', (p) => {
   }
   modelShown = !done;
 });
-ml.on('device', (d) => setEngine(d.device));
+ml.on('device', (d) => {
+  setEngine(d.device);
+  if (d.reason) {
+    toast('WebGPU failed on this device, so the AI switched to the CPU (WASM). Indexing continues, just a bit slower.', 7000);
+    $('#st-engine').title = `AI runs on your CPU. WebGPU failed: ${d.reason}`;
+  }
+});
 function setEngine(device: string) {
   const el = $('#st-engine');
   el.textContent = device === 'webgpu' ? 'WebGPU' : 'WASM';
@@ -251,10 +259,31 @@ function setEngine(device: string) {
   el.title = device === 'webgpu' ? 'AI runs on your GPU' : 'AI runs on your CPU (WebGPU unavailable)';
 }
 
+function failSummary(p: Progress) {
+  const reasons = new Set(p.errors.map((e) => e.reason));
+  return reasons.size === 1 ? `${p.failed} could not be read: ${[...reasons][0]}` : `${p.failed} could not be read`;
+}
+
 function onProgress(p: Progress) {
   pg.box.hidden = false;
+  lastErrors = p.errors;
+  const finished = p.done >= p.total && !p.current;
+  pg.why.hidden = !p.errors.length;
+  pg.close.hidden = !(finished && p.errors.length);
+  if (p.errors.length) {
+    const list = $('#fail-list');
+    list.replaceChildren(...p.errors.map((e) => {
+      const li = document.createElement('li');
+      const b = document.createElement('b');
+      b.textContent = e.name;
+      const sp = document.createElement('span');
+      sp.textContent = e.reason;
+      li.append(b, sp);
+      return li;
+    }));
+  }
   pg.title.textContent = p.done < p.total ? `Indexing ${p.done + 1} of ${p.total}` : `Indexed ${p.total - p.skipped - p.failed} new`;
-  if (!modelShown) pg.detail.textContent = p.current ? `${p.stage ?? 'Reading'} · ${p.current}` : p.failed ? `${p.failed} could not be read` : 'Done';
+  if (!modelShown) pg.detail.textContent = p.current ? `${p.stage ?? 'Reading'} · ${p.current}` : p.failed ? failSummary(p) : 'Done';
   pg.bar.style.width = `${(p.done / Math.max(1, p.total)) * 100}%`;
 }
 
@@ -314,7 +343,8 @@ async function runIngest(entries: Entry[]) {
     await relayout();
     if (query.text || query.color || query.similarTo != null) runSearch(); else refreshGrid();
     updateEmpty();
-    setTimeout(() => (pg.box.hidden = true), 2500);
+    // Keep the summary up when something failed, so the reasons stay one click away.
+    if (!lastErrors.length) setTimeout(() => (pg.box.hidden = true), 2500);
   }
 }
 let gridSoon = 0;

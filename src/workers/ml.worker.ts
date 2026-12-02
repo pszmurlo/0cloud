@@ -13,6 +13,13 @@ import { expose, emit, transfer } from '../lib/rpc';
 import { extractPalette } from '../lib/color';
 
 env.allowLocalModels = false;
+// We alias onnxruntime-web/webgpu to the JSEP build (see vite.config.ts), so point ORT at
+// the matching JSEP binaries instead of the asyncify ones Transformers.js picks by default.
+{
+  const ort: any = env.backends.onnx;
+  const base = `https://cdn.jsdelivr.net/npm/onnxruntime-web@${ort.versions?.web}/dist/`;
+  ort.wasm.wasmPaths = { mjs: `${base}ort-wasm-simd-threaded.jsep.mjs`, wasm: `${base}ort-wasm-simd-threaded.jsep.wasm` };
+}
 env.useBrowserCache = true;
 
 const CLIP_ID = 'Xenova/mobileclip_s0';
@@ -70,6 +77,39 @@ async function withFallback<T>(load: (d: Device) => Promise<T>, test?: (m: T) =>
   }
 }
 
+/**
+ * Some GPUs/drivers pass the load-time smoke test and then fail on real inputs
+ * (e.g. "setPipeline ... is not of type 'GPUComputePipeline'"). When a WebGPU run
+ * throws, drop every model, reload on WASM and retry the call once.
+ */
+let generation = 0;
+async function disposeModels() {
+  const ms = [textModel, visionModel, asr];
+  textModel = visionModel = asr = null;
+  textReady = visionReady = asrReady = null;
+  for (const m of ms) {
+    try { await m?.dispose?.(); } catch {}
+  }
+}
+async function gpuSafe<T>(run: () => Promise<T>): Promise<T> {
+  await getDevice();
+  const g = generation, d = device;
+  try {
+    return await run();
+  } catch (err: any) {
+    if (d !== 'webgpu') throw err;
+    if (g === generation) {
+      generation++;
+      console.warn('WebGPU failed during inference, switching to WASM', err);
+      device = 'wasm';
+      deviceReady = Promise.resolve('wasm');
+      await disposeModels();
+      emit('device', { device, reason: String(err?.message ?? err) });
+    }
+    return run();
+  }
+}
+
 function ensureText() {
   if (!textReady)
     textReady = (async () => {
@@ -118,7 +158,8 @@ function normalize(v: Float32Array) {
   return v;
 }
 
-async function embedTexts(texts: string[]): Promise<Float32Array[]> {
+const embedTexts = (texts: string[]) => gpuSafe(() => embedTextsOnce(texts));
+async function embedTextsOnce(texts: string[]): Promise<Float32Array[]> {
   await ensureText();
   const out: Float32Array[] = [];
   const B = 32;
@@ -163,7 +204,13 @@ function fit(w: number, h: number, max: number) {
 }
 
 async function processImage({ blob, wantEmbedding = true }: { blob: Blob; wantEmbedding?: boolean }) {
-  const bmp = await createImageBitmap(blob);
+  let bmp: ImageBitmap;
+  try {
+    bmp = await createImageBitmap(blob);
+  } catch {
+    const t = blob.type || 'this format';
+    throw new Error(/hei[cf]/i.test(t) ? 'HEIC images can\'t be decoded by this browser' : `the browser can't decode ${t}`);
+  }
   const { width: W, height: H } = bmp;
 
   // Thumbnail (grid + canvas) and preview (inspector).
@@ -194,7 +241,6 @@ async function processImage({ blob, wantEmbedding = true }: { blob: Blob; wantEm
 
   let embedding: Float32Array | null = null;
   if (wantEmbedding) {
-    await ensureVision();
     // CLIP input from the thumbnail (>= 256px on short side is plenty for 256px MobileCLIP).
     const [cw, ch] = fit(W, H, 512);
     const cc = new OffscreenCanvas(cw, ch);
@@ -202,16 +248,26 @@ async function processImage({ blob, wantEmbedding = true }: { blob: Blob; wantEm
     cctx.drawImage(bmp, 0, 0, cw, ch);
     const id = cctx.getImageData(0, 0, cw, ch);
     const raw = new RawImage(id.data, cw, ch, 4).rgb();
-    const inputs = await processor(raw);
-    const { image_embeds } = await visionModel(inputs);
-    embedding = normalize(Float32Array.from(image_embeds.data as Float32Array));
+    try {
+      embedding = await gpuSafe(async () => {
+        await ensureVision();
+        const { image_embeds } = await visionModel(await processor(raw));
+        return normalize(Float32Array.from(image_embeds.data as Float32Array));
+      });
+    } catch (err: any) {
+      bmp.close();
+      throw new Error(`AI vision model failed: ${err?.message ?? err}`);
+    }
   }
   bmp.close();
   const list: Transferable[] = embedding ? [embedding.buffer] : [];
   return transfer({ width: W, height: H, thumb, preview, palette, embedding }, list);
 }
 
-async function transcribe({ pcm, language }: { pcm: Float32Array; language?: string }) {
+async function transcribe(a: { pcm: Float32Array; language?: string }) {
+  return gpuSafe(() => transcribeOnce(a));
+}
+async function transcribeOnce({ pcm, language }: { pcm: Float32Array; language?: string }) {
   await ensureAsr();
   const out = await asr(pcm, {
     chunk_length_s: 30,

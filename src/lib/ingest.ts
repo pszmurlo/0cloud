@@ -11,7 +11,7 @@ const EXT: Record<string, Kind> = {
 export const kindOf = (name: string): Kind | null => EXT[name.split('.').pop()?.toLowerCase() ?? ''] ?? null;
 
 export interface Entry { root: string; path: string; file?: File; handle?: FileSystemFileHandle }
-export interface Progress { done: number; total: number; current?: string; stage?: string; skipped: number; failed: number }
+export interface Progress { done: number; total: number; current?: string; stage?: string; skipped: number; failed: number; errors: { name: string; reason: string }[] }
 
 const sessionFiles = new Map<string, File>();
 type Settings = { ocr: 'smart' | 'always' | 'off'; transcribe: boolean; ocrLang: string; asrLang: string };
@@ -285,7 +285,7 @@ async function processAudioFile(file: File, stage: (s: string) => void) {
 
 // ---------- Queue ----------
 export async function ingest(entries: Entry[], onItem: (it: Item) => void, onProgress: (p: Progress) => void) {
-  const p: Progress = { done: 0, total: entries.length, skipped: 0, failed: 0 };
+  const p: Progress = { done: 0, total: entries.length, skipped: 0, failed: 0, errors: [] };
   onProgress(p);
   for (const e of entries) {
     try {
@@ -315,12 +315,18 @@ export async function ingest(entries: Entry[], onItem: (it: Item) => void, onPro
         } catch (err: any) {
           console.warn('failed to index', file.name, err);
           p.failed++;
+          p.errors.push({ name: e.path, reason: String(err?.message ?? err) });
           await db.call('fail', { id: reg.id, error: String(err?.message ?? err) });
         }
       }
-    } catch (err) {
+    } catch (err: any) {
       console.warn('read failed', e.path, err);
       p.failed++;
+      const msg = String(err?.message ?? err);
+      p.errors.push({
+        name: e.path,
+        reason: err?.name === 'NotAllowedError' ? 'no permission to read this file' : err?.name === 'NotFoundError' ? 'file was moved or deleted' : `couldn't open the file (${msg})`,
+      });
     }
     p.done++;
     onProgress(p);
