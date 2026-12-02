@@ -7,10 +7,11 @@
 export const MODEL_ID = 'onnx-community/siglip2-base-patch16-256-ONNX';
 
 /**
- * Image model precision. fp16 needs shader-f16 on WebGPU; without it the GPU runs fp32 (same
- * vectors, twice the download). On WASM fp16 weights run fine on the CPU.
+ * Image model precision: 4-bit weights with fp32 math (63 MB). The same everywhere, so the GPU
+ * and CPU paths give the same vectors. Measured: recall@1 69.8% vs 70.8% for fp16 (186 MB), and
+ * any fp16 math (fp16, q4f16) returns wrong vectors on Apple GPUs (56% agreement with the CPU).
  */
-export const VISION_DTYPES = { gpuF16: 'fp16', gpu: 'fp32', wasm: 'fp16' } as const;
+export const VISION_DTYPE = 'q4';
 
 /**
  * Text model precision and device. 4-bit (q4f16) matches fp16 recall; the 8-bit model loses
@@ -23,4 +24,4 @@ export const TEXT_DTYPE = 'q4f16';
 export const TEXT_MAX_TOKENS = 64;
 
 /** Changing this re-embeds the whole library (from stored previews and text, no files needed). */
-export const INDEX_KEY = `${MODEL_ID}|${TEXT_DTYPE}|3`;
+export const INDEX_KEY = `${MODEL_ID}|${VISION_DTYPE}|${TEXT_DTYPE}|3`;

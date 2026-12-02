@@ -4,14 +4,14 @@
 import fs from 'node:fs';
 import * as T from '@huggingface/transformers';
 import { PROBE_SIZE, PROBE_TEXT, probePixels } from '../src/lib/probe.ts';
-import { MODEL_ID, TEXT_DTYPE, TEXT_MAX_TOKENS, VISION_DTYPES } from '../src/lib/models.ts';
+import { MODEL_ID, TEXT_DTYPE, TEXT_MAX_TOKENS, VISION_DTYPE } from '../src/lib/models.ts';
 
 const norm = (v) => { let s = 0; for (const x of v) s += x * x; s = Math.sqrt(s); return Float32Array.from(v, (x) => x / s); };
 const b64 = (f) => Buffer.from(f.buffer).toString('base64');
 
 const tok = await T.AutoTokenizer.from_pretrained(MODEL_ID);
 const proc = await T.AutoProcessor.from_pretrained(MODEL_ID);
-const vm = await T.SiglipVisionModel.from_pretrained(MODEL_ID, { dtype: VISION_DTYPES.wasm, device: 'cpu' });
+const vm = await T.SiglipVisionModel.from_pretrained(MODEL_ID, { dtype: VISION_DTYPE, device: 'cpu' });
 const v = (await vm(await proc(new T.RawImage(probePixels(), PROBE_SIZE, PROBE_SIZE, 3)))).pooler_output.data;
 const tm = await T.SiglipTextModel.from_pretrained(MODEL_ID, { dtype: TEXT_DTYPE, device: 'cpu' });
 const t = (await tm(tok([PROBE_TEXT.toLowerCase()], { padding: 'max_length', truncation: true, max_length: TEXT_MAX_TOKENS }))).pooler_output.data;

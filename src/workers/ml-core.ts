@@ -4,7 +4,7 @@
 import type * as TF from '@huggingface/transformers';
 import { expose, emit, transfer } from '../lib/rpc';
 import { extractPalette } from '../lib/color';
-import { MODEL_ID, TEXT_DTYPE, TEXT_MAX_TOKENS, VISION_DTYPES } from '../lib/models';
+import { MODEL_ID, TEXT_DTYPE, TEXT_MAX_TOKENS, VISION_DTYPE } from '../lib/models';
 import { PROBE_SIZE, PROBE_TEXT, cosine, decodeRef, probePixels } from '../lib/probe';
 import { REF_TEXT, REF_VISION } from '../lib/probe-ref';
 
@@ -41,7 +41,6 @@ const ASR_ID = 'onnx-community/whisper-tiny';
 
 type Device = 'webgpu' | 'wasm';
 let device: Device = 'wasm';
-let gpuF16 = false;
 let deviceReady: Promise<Device> | null = null;
 
 async function detectDevice(): Promise<Device> {
@@ -49,10 +48,7 @@ async function detectDevice(): Promise<Device> {
     const gpu = (navigator as any).gpu;
     if (gpu) {
       const adapter = await gpu.requestAdapter();
-      if (adapter) {
-        gpuF16 = adapter.features.has('shader-f16');
-        return 'webgpu';
-      }
+      if (adapter) return 'webgpu';
     }
   } catch {}
   return 'wasm';
@@ -175,11 +171,7 @@ function ensureVision() {
       const ref = decodeRef(REF_VISION);
       visionModel = await withFallback(
         'image model',
-        (d) => SiglipVisionModel.from_pretrained(MODEL_ID, {
-          device: d,
-          dtype: d === 'wasm' ? VISION_DTYPES.wasm : gpuF16 ? VISION_DTYPES.gpuF16 : VISION_DTYPES.gpu,
-          progress_callback: progress('clip'),
-        } as any),
+        (d) => SiglipVisionModel.from_pretrained(MODEL_ID, { device: d, dtype: VISION_DTYPE, progress_callback: progress('clip') } as any),
         async (m: any) => cosine((await m(await processor(new RawImage(probePixels(), PROBE_SIZE, PROBE_SIZE, 3)))).pooler_output.data, ref),
       );
     })();
