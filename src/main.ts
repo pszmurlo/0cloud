@@ -182,10 +182,15 @@ function setSimilarChip(id: number) {
   qInput.placeholder = it ? `Similar to “${it.name}” · Esc to clear` : 'Similar items';
   html.classList.add('similar-mode');
 }
+// Phones get a placeholder that fits the narrower field instead of being cut mid-word.
+const narrow = matchMedia('(max-width: 640px)');
+const basePlaceholder = () => (narrow.matches ? 'Search your vault…' : 'Search by meaning, text or #color…');
+narrow.addEventListener('change', () => { if (!html.classList.contains('similar-mode')) qInput.placeholder = basePlaceholder(); });
 function clearSimilarChip() {
-  qInput.placeholder = 'Search by meaning, text or #color…';
+  qInput.placeholder = basePlaceholder();
   html.classList.remove('similar-mode');
 }
+qInput.placeholder = basePlaceholder();
 
 // ---------------- Colour search ----------------
 const SWATCHES = ['#e8443a', '#ff8a3d', '#f6c945', '#b5d33d', '#3fbf74', '#2bb5a8', '#38a6f0', '#3d5afe', '#7b5cff', '#c45cf2', '#ff6fb5', '#f2e6d8', '#c9a27e', '#7a5a43', '#8b9199', '#222428'];
@@ -194,6 +199,7 @@ for (const c of SWATCHES) {
   const b = document.createElement('button');
   b.style.setProperty('--c', c);
   b.title = c;
+  b.setAttribute('aria-label', `Search for ${c}`);
   b.addEventListener('click', () => { setColor(c); ($('#color-pop') as any).hidePopover(); });
   cpGrid.appendChild(b);
 }
@@ -383,7 +389,7 @@ async function pickFolder() {
     $<HTMLInputElement>('#dir-input').click();
   }
 }
-$('#add-btn').addEventListener('click', pickFolder);
+document.querySelectorAll('.add-btn').forEach((b) => b.addEventListener('click', pickFolder));
 $('#empty-add').addEventListener('click', pickFolder);
 $('#empty-files').addEventListener('click', () => $<HTMLInputElement>('#file-input').click());
 for (const id of ['#dir-input', '#file-input']) {
