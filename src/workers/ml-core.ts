@@ -1,9 +1,12 @@
 /// <reference lib="webworker" />
-// On-device AI worker core: CLIP (MobileCLIP-S0) embeddings, thumbnails, palettes, Whisper.
+// On-device AI worker core: SigLIP 2 image/text embeddings, thumbnails, palettes, Whisper.
 // Built twice (see ml.worker.ts and ml-jsep.worker.ts), once per ONNX Runtime WebGPU engine.
 import type * as TF from '@huggingface/transformers';
 import { expose, emit, transfer } from '../lib/rpc';
 import { extractPalette } from '../lib/color';
+import { MODEL_ID, TEXT_DTYPE, TEXT_MAX_TOKENS, VISION_DTYPE } from '../lib/models';
+import { PROBE_SIZE, PROBE_TEXT, cosine, decodeRef, probePixels } from '../lib/probe';
+import { REF_TEXT, REF_VISION } from '../lib/probe-ref';
 
 /**
  * native: ORT's newest WebGPU engine (C++ EP over WebGPU). Fastest when it works, but young:
@@ -14,7 +17,7 @@ export type Engine = 'native' | 'jsep';
 export const ENGINE_FAILED = 'ENGINE_FAILED';
 
 export function startMl(T: typeof TF, engine: Engine) {
-const { env, AutoTokenizer, AutoProcessor, CLIPTextModelWithProjection, CLIPVisionModelWithProjection, RawImage, pipeline } = T;
+const { env, AutoTokenizer, AutoProcessor, SiglipTextModel, SiglipVisionModel, RawImage, pipeline } = T;
 const ortVersion: string = (env.backends.onnx as any).versions?.web ?? '';
 if (engine === 'jsep') {
   // onnxruntime-web/webgpu is swapped for the JSEP build in this worker (see vite.config.ts),
@@ -34,7 +37,6 @@ const engineFailure = (err: any) => {
 env.allowLocalModels = false;
 env.useBrowserCache = true;
 
-const CLIP_ID = 'Xenova/mobileclip_s0';
 const ASR_ID = 'onnx-community/whisper-tiny';
 
 type Device = 'webgpu' | 'wasm';
@@ -71,24 +73,43 @@ async function getDevice() {
 
 /**
  * Load a model on the best device. WebGPU can expose an adapter yet still fail at
- * execution time (driver bugs, software adapters), so we smoke-test it and drop to WASM.
+ * execution time (driver bugs, software adapters), or worse, run fine and return wrong
+ * numbers. So on WebGPU each model must pass a known-answer test (see lib/probe.ts) before
+ * it is used; otherwise that model runs on WASM (or, on the newest engine, the engine is
+ * switched). `check` returns the agreement (cosine) with the CPU reference.
  */
-async function withFallback<T>(load: (d: Device) => Promise<T>, test?: (m: T) => Promise<unknown>): Promise<T> {
+const MIN_AGREEMENT = 0.97;
+async function withFallback<T>(
+  name: string,
+  load: (d: Device) => Promise<T>,
+  check?: (m: T) => Promise<number>,
+  gpuOk = true,
+): Promise<T> {
   const d = await getDevice();
-  try {
-    const m = await load(d);
-    // Run the smoke test twice: some engines only surface a failed shader compile on the next run.
-    if (d === 'webgpu' && test) { await test(m); await test(m); }
-    return m;
-  } catch (err) {
-    if (d === 'wasm') throw err;
-    if (engine === 'native') throw engineFailure(err);
-    console.warn('WebGPU unusable here, falling back to WASM', err);
-    device = 'wasm';
-    deviceReady = Promise.resolve('wasm');
-    emit('device', { device, engine, reason: String((err as any)?.message ?? err) });
-    return load('wasm');
+  if (d === 'webgpu' && gpuOk) {
+    let m: T | undefined;
+    try {
+      m = await load('webgpu');
+      if (check) {
+        // Run it twice: some engines only surface a failed shader compile on the next run.
+        const agreement = Math.min(await check(m), await check(m));
+        if (!(agreement >= MIN_AGREEMENT))
+          throw new Error(`the ${name} gave wrong results on WebGPU (${(agreement * 100).toFixed(0)}% agreement with the CPU reference)`);
+      }
+      return m;
+    } catch (err: any) {
+      try { await (m as any)?.dispose?.(); } catch {}
+      if (engine === 'native') throw engineFailure(err);
+      console.warn(`WebGPU unusable for the ${name}, running it on WASM`, err);
+      emit('model-device', { model: name, device: 'wasm', engine, reason: String(err?.message ?? err) });
+    }
   }
+  const m = await load('wasm');
+  if (check) {
+    const agreement = await check(m);
+    if (!(agreement >= MIN_AGREEMENT)) console.error(`The ${name} disagrees with its CPU reference on WASM (${agreement}). Regenerate src/lib/probe-ref.ts.`);
+  }
+  return m;
 }
 
 /**
@@ -125,13 +146,19 @@ async function gpuSafe<T>(run: () => Promise<T>): Promise<T> {
   }
 }
 
+const tokenize = (texts: string[]) =>
+  tokenizer(texts.map((t) => t.toLowerCase()), { padding: 'max_length', truncation: true, max_length: TEXT_MAX_TOKENS });
+
 function ensureText() {
   if (!textReady)
     textReady = (async () => {
-      tokenizer = await AutoTokenizer.from_pretrained(CLIP_ID, { progress_callback: progress('clip') });
+      tokenizer = await AutoTokenizer.from_pretrained(MODEL_ID, { progress_callback: progress('clip') });
+      const ref = decodeRef(REF_TEXT);
       textModel = await withFallback(
-        (d) => CLIPTextModelWithProjection.from_pretrained(CLIP_ID, { device: d, dtype: 'q8', progress_callback: progress('clip') } as any),
-        (m: any) => m(tokenizer(['test'], { padding: 'max_length', truncation: true })),
+        'search text model',
+        (d) => SiglipTextModel.from_pretrained(MODEL_ID, { device: d, dtype: TEXT_DTYPE, progress_callback: progress('clip') } as any),
+        async (m: any) => cosine((await m(tokenize([PROBE_TEXT]))).pooler_output.data, ref),
+        false, // CPU only: see TEXT_DTYPE in lib/models.ts
       );
     })();
   return textReady;
@@ -140,10 +167,12 @@ function ensureText() {
 function ensureVision() {
   if (!visionReady)
     visionReady = (async () => {
-      processor = await AutoProcessor.from_pretrained(CLIP_ID, { progress_callback: progress('clip') } as any);
+      processor = await AutoProcessor.from_pretrained(MODEL_ID, { progress_callback: progress('clip') } as any);
+      const ref = decodeRef(REF_VISION);
       visionModel = await withFallback(
-        (d) => CLIPVisionModelWithProjection.from_pretrained(CLIP_ID, { device: d, dtype: 'fp32', progress_callback: progress('clip') } as any),
-        async (m: any) => m(await processor(new RawImage(new Uint8ClampedArray(64 * 64 * 3).fill(128), 64, 64, 3))),
+        'image model',
+        (d) => SiglipVisionModel.from_pretrained(MODEL_ID, { device: d, dtype: VISION_DTYPE, progress_callback: progress('clip') } as any),
+        async (m: any) => cosine((await m(await processor(new RawImage(probePixels(), PROBE_SIZE, PROBE_SIZE, 3)))).pooler_output.data, ref),
       );
     })();
   return visionReady;
@@ -153,13 +182,15 @@ function ensureAsr() {
   if (!asrReady)
     asrReady = (async () => {
       asr = await withFallback(
+        'speech model',
         (d) =>
           pipeline('automatic-speech-recognition', ASR_ID, {
             device: d,
             dtype: d === 'webgpu' ? { encoder_model: 'fp32', decoder_model_merged: 'q4' } : 'q8',
             progress_callback: progress('whisper'),
           } as any),
-        (p: any) => p(new Float32Array(16000)),
+        // No known answer for speech yet: this only checks that it runs.
+        async (p: any) => (await p(new Float32Array(16000)), 1),
       );
     })();
   return asrReady;
@@ -180,22 +211,22 @@ async function embedTextsOnce(texts: string[]): Promise<Float32Array[]> {
   const B = 32;
   for (let i = 0; i < texts.length; i += B) {
     const chunk = texts.slice(i, i + B);
-    const inputs = tokenizer(chunk, { padding: 'max_length', truncation: true });
-    const { text_embeds } = await textModel(inputs);
-    const d = text_embeds.dims[1];
-    const data = text_embeds.data as Float32Array;
+    const { pooler_output } = await textModel(tokenize(chunk));
+    const d = pooler_output.dims[1];
+    const data = pooler_output.data as Float32Array;
     for (let j = 0; j < chunk.length; j++) out.push(normalize(Float32Array.from(data.subarray(j * d, (j + 1) * d))));
   }
   return out;
 }
 
-/** Long text (PDF / transcripts): embed a few windows and average, so meaning beyond 77 tokens counts. */
+/** Long text (PDF / transcripts): embed a few windows and average, so meaning beyond 64 tokens counts. */
 async function embedLongText(text: string): Promise<Float32Array | null> {
   const clean = text.replace(/\s+/g, ' ').trim();
   if (clean.length < 3) return null;
   const words = clean.split(' ');
   const windows: string[] = [];
-  for (let i = 0; i < words.length && windows.length < 6; i += 45) windows.push(words.slice(i, i + 50).join(' '));
+  // ~35 words fit in 64 tokens even for Polish, which tokenizes longer than English.
+  for (let i = 0; i < words.length && windows.length < 8; i += 30) windows.push(words.slice(i, i + 35).join(' '));
   const vecs = await embedTexts(windows);
   const acc = new Float32Array(vecs[0].length);
   vecs.forEach((v, k) => {
@@ -216,6 +247,37 @@ async function canvasBlob(c: OffscreenCanvas, q = 0.82) {
 function fit(w: number, h: number, max: number) {
   const s = Math.min(1, max / Math.max(w, h));
   return [Math.max(1, Math.round(w * s)), Math.max(1, Math.round(h * s))];
+}
+
+/** Image vector from a decoded picture (512 px is plenty for the model's 256 px input). */
+async function embedBitmap(bmp: ImageBitmap): Promise<Float32Array> {
+  const [cw, ch] = fit(bmp.width, bmp.height, 512);
+  const cc = new OffscreenCanvas(cw, ch);
+  const cctx = cc.getContext('2d', { willReadFrequently: true })!;
+  cctx.imageSmoothingQuality = 'high';
+  cctx.drawImage(bmp, 0, 0, cw, ch);
+  const raw = new RawImage(cctx.getImageData(0, 0, cw, ch).data, cw, ch, 4).rgb();
+  try {
+    return await gpuSafe(async () => {
+      await ensureVision();
+      const { pooler_output } = await visionModel(await processor(raw));
+      return normalize(Float32Array.from(pooler_output.data as Float32Array));
+    });
+  } catch (err: any) {
+    if (String(err?.message).startsWith(ENGINE_FAILED)) throw err;
+    throw new Error(`AI vision model failed: ${err?.message ?? err}`);
+  }
+}
+
+/** Re-embed an already indexed picture from its stored preview (model upgrades). */
+async function embedImage({ blob }: { blob: Blob }) {
+  const bmp = await createImageBitmap(blob);
+  try {
+    const v = await embedBitmap(bmp);
+    return transfer(v, [v.buffer]);
+  } finally {
+    bmp.close();
+  }
 }
 
 async function processImage({ blob, wantEmbedding = true }: { blob: Blob; wantEmbedding?: boolean }) {
@@ -256,23 +318,11 @@ async function processImage({ blob, wantEmbedding = true }: { blob: Blob; wantEm
 
   let embedding: Float32Array | null = null;
   if (wantEmbedding) {
-    // CLIP input from the thumbnail (>= 256px on short side is plenty for 256px MobileCLIP).
-    const [cw, ch] = fit(W, H, 512);
-    const cc = new OffscreenCanvas(cw, ch);
-    const cctx = cc.getContext('2d', { willReadFrequently: true })!;
-    cctx.drawImage(bmp, 0, 0, cw, ch);
-    const id = cctx.getImageData(0, 0, cw, ch);
-    const raw = new RawImage(id.data, cw, ch, 4).rgb();
     try {
-      embedding = await gpuSafe(async () => {
-        await ensureVision();
-        const { image_embeds } = await visionModel(await processor(raw));
-        return normalize(Float32Array.from(image_embeds.data as Float32Array));
-      });
-    } catch (err: any) {
+      embedding = await embedBitmap(bmp);
+    } catch (err) {
       bmp.close();
-      if (String(err?.message).startsWith(ENGINE_FAILED)) throw err;
-    throw new Error(`AI vision model failed: ${err?.message ?? err}`);
+      throw err;
     }
   }
   bmp.close();
@@ -296,7 +346,21 @@ async function transcribeOnce({ pcm, language }: { pcm: Float32Array; language?:
   return { text };
 }
 
+/** Raw (unchecked) embeddings of the probe image and phrase, for the known-answer test. */
+async function probeVectors() {
+  await Promise.all([ensureText(), ensureVision()]);
+  const { pooler_output: t } = await textModel(tokenize([PROBE_TEXT]));
+  const { pooler_output: v } = await visionModel(await processor(new RawImage(probePixels(), PROBE_SIZE, PROBE_SIZE, 3)));
+  return {
+    text: normalize(Float32Array.from(t.data as Float32Array)),
+    vision: normalize(Float32Array.from(v.data as Float32Array)),
+    device,
+  };
+}
+
 expose({
+  probeVectors,
+  forceWasm() { device = 'wasm'; deviceReady = Promise.resolve('wasm'); return disposeModels(); },
   async init() {
     const d = await getDevice();
     const isolated = (self as any).crossOriginIsolated ?? false;
@@ -315,6 +379,7 @@ expose({
     return v ? transfer(v, [v.buffer]) : null;
   },
   processImage,
+  embedImage,
   transcribe,
   device: () => device,
 });

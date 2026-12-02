@@ -1,6 +1,6 @@
 // Import pipeline: enumerate local files and index them fully on-device.
 import { get, set, del, keys } from 'idb-keyval';
-import { db, ml, type Item } from './store';
+import { db, ml, mediaBlob, type Item } from './store';
 
 export type Kind = 'image' | 'pdf' | 'audio';
 const EXT: Record<string, Kind> = {
@@ -121,7 +121,7 @@ async function looksLikeText(e: Float32Array) {
       texts: ['a screenshot of text', 'a document with printed text', 'a poster with typography and words', 'a photo of a scene', 'a picture of objects', 'an abstract image'],
     });
   const s = textProbe!.map((p) => p.reduce((acc, v, i) => acc + v * e[i], 0));
-  return Math.max(s[0], s[1], s[2]) > Math.max(s[3], s[4], s[5]) + 0.005;
+  return Math.max(s[0], s[1], s[2]) > Math.max(s[3], s[4], s[5]) + 0.003;
 }
 
 function blend(a: Float32Array | null, b: Float32Array | null, wa = 0.5) {
@@ -281,6 +281,22 @@ async function processAudioFile(file: File, stage: (s: string) => void) {
   }
   const emb = await ml.call('embedLongText', { text: body || file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ') });
   return { width: r.width, height: r.height, palette: r.palette, thumb: r.thumb, preview: r.preview, duration, body, emb };
+}
+
+/**
+ * Rebuild an indexed item's vector without its original file, from the stored preview and
+ * text, the same way ingest builds it. Used after the AI model changes.
+ */
+export async function rebuildEmbedding(it: Item & { body: string }): Promise<Float32Array | null> {
+  const stem = it.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ');
+  if (it.kind === 'audio') return ml.call('embedLongText', { text: it.body || stem });
+  const blob = await mediaBlob(it.id);
+  const v: Float32Array | null = blob ? await ml.call('embedImage', { blob }) : null;
+  if (it.kind === 'pdf') {
+    const t = it.body ? await ml.call('embedLongText', { text: `${stem}. ${it.body}` }) : null;
+    return blend(v, t, 0.45);
+  }
+  return it.body.length > 40 ? blend(v, await ml.call('embedLongText', { text: it.body }), 0.75) : v;
 }
 
 // ---------- Queue ----------

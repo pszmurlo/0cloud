@@ -114,3 +114,71 @@ export function extractPalette(px: Uint8ClampedArray, k = 6): Swatch[] {
 }
 
 export const kindIcon: Record<string, string> = { image: '◐', pdf: '▤', audio: '◉' };
+
+// ---------- Colour words in search queries ----------
+// CLIP (especially a small one) is weak at colour: for "red dress" it happily ranks any
+// person in a dress first. So colour words in a query also score each item's dominant
+// palette. A word covers a region of OKLab (hue range, chroma and lightness limits), not one
+// swatch, so "red" matches crimson, scarlet and dark red alike, but not skin tones.
+interface ColorRegion { hue?: [number, number]; cMin?: number; cMax?: number; lMin?: number; lMax?: number }
+const R = (hue: [number, number] | undefined, cMin = 0, cMax = 1, lMin = 0, lMax = 1): ColorRegion => ({ hue, cMin, cMax, lMin, lMax });
+const REGIONS: Record<string, ColorRegion> = {
+  red: R([8, 42], 0.1, 1, 0.28, 0.78),
+  orange: R([44, 75], 0.11, 1, 0.6),
+  yellow: R([78, 115], 0.09, 1, 0.7),
+  gold: R([70, 100], 0.08, 1, 0.55),
+  green: R([118, 178], 0.06),
+  teal: R([178, 225], 0.05),
+  blue: R([228, 278], 0.06),
+  navy: R([235, 278], 0.05, 1, 0, 0.42),
+  purple: R([280, 335], 0.06),
+  pink: R([335, 375], 0.06, 1, 0.6),
+  brown: R([30, 80], 0.04, 0.15, 0.2, 0.56),
+  beige: R([55, 110], 0.02, 0.08, 0.8),
+  black: R(undefined, 0, 0.05, 0, 0.24),
+  white: R(undefined, 0, 0.04, 0.9),
+  gray: R(undefined, 0, 0.03, 0.35, 0.86),
+};
+const ALIASES: Record<string, string> = {
+  red: 'red', scarlet: 'red', crimson: 'red', burgundy: 'red', maroon: 'red',
+  orange: 'orange', yellow: 'yellow', golden: 'gold', gold: 'gold',
+  green: 'green', olive: 'green', lime: 'green', emerald: 'green',
+  teal: 'teal', turquoise: 'teal', cyan: 'teal', aqua: 'teal',
+  blue: 'blue', azure: 'blue', navy: 'navy',
+  purple: 'purple', violet: 'purple', lilac: 'purple', lavender: 'purple', magenta: 'pink',
+  pink: 'pink', rose: 'pink', brown: 'brown', tan: 'brown', beige: 'beige',
+  black: 'black', white: 'white', gray: 'gray', grey: 'gray', silver: 'gray',
+};
+
+/** Colour words in a query ("a red dress" -> ['red']). "black and white" means monochrome, not two colours. */
+export function colorTermsIn(text: string): string[] {
+  const t = text.toLowerCase().replace(/black\s*(and|&|n)\s*white|b\s*&\s*w/g, ' ');
+  const out = new Set<string>();
+  for (const w of t.split(/[^a-z]+/)) if (ALIASES[w]) out.add(ALIASES[w]);
+  return [...out];
+}
+
+/** How strongly a palette shows a colour word, in [0, 1]. */
+export function colorTermScore(term: string, palette: Swatch[]): number {
+  const r = REGIONS[term];
+  if (!r) return 0;
+  let best = 0;
+  for (const sw of palette) {
+    const C = Math.hypot(sw.a, sw.b);
+    let m = 1;
+    if (r.hue) {
+      let h = (Math.atan2(sw.b, sw.a) * 180) / Math.PI;
+      if (h < r.hue[0]) h += 360;
+      const d = h <= r.hue[1] ? 0 : Math.min(h - r.hue[1], r.hue[0] + 360 - h);
+      m *= Math.exp(-((d / 10) ** 2));
+    }
+    if (C < r.cMin!) m *= Math.exp(-(((r.cMin! - C) / 0.025) ** 2));
+    if (C > r.cMax!) m *= Math.exp(-(((C - r.cMax!) / 0.025) ** 2));
+    if (sw.L < r.lMin!) m *= Math.exp(-(((r.lMin! - sw.L) / 0.06) ** 2));
+    if (sw.L > r.lMax!) m *= Math.exp(-(((sw.L - r.lMax!) / 0.06) ** 2));
+    // A colour covering ~45% of the picture counts fully; small accents count less.
+    const s = m * Math.pow(Math.min(1, sw.w * 2.2), 0.6);
+    if (s > best) best = s;
+  }
+  return best;
+}

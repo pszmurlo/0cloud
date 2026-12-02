@@ -3,7 +3,7 @@ import '@fontsource-variable/jetbrains-mono';
 import './styles.css';
 import { db, ml, forgetMedia, forgetBitmap, type Item } from './lib/store';
 import {
-  addDirectoryRoot, addSessionRoot, entriesFromFiles, forgetRoot, ingest, kindOf, rootHandle, scanRoot,
+  addDirectoryRoot, addSessionRoot, entriesFromFiles, forgetRoot, ingest, kindOf, rebuildEmbedding, rootHandle, scanRoot,
   settings, saveSettings, walk, type Entry, type Progress,
 } from './lib/ingest';
 import { VOCAB, promptFor } from './lib/vocab';
@@ -257,6 +257,12 @@ ml.on('device', (d) => {
     el.title += `. WebGPU failed: ${d.reason}`;
   }
 });
+// One model failed its known-answer test on WebGPU and runs on the CPU; the rest stay on the GPU.
+const cpuModels = new Map<string, string>();
+ml.on('model-device', (d) => {
+  cpuModels.set(d.model, d.reason);
+  setEngine('webgpu', d.engine);
+});
 function setEngine(device: string, engine: string = ml.engine) {
   const el = $('#st-engine');
   el.textContent = device === 'webgpu' ? 'WebGPU' : 'WASM';
@@ -264,6 +270,7 @@ function setEngine(device: string, engine: string = ml.engine) {
   el.title = device === 'webgpu'
     ? `AI runs on your GPU (${engine === 'native' ? 'newest ONNX Runtime WebGPU engine' : 'stable ONNX Runtime WebGPU engine'})`
     : 'AI runs on your CPU (WebGPU unavailable)';
+  if (device === 'webgpu') for (const [model, reason] of cpuModels) el.title += `. The ${model} runs on the CPU: ${reason}`;
 }
 
 function failSummary(p: Progress) {
@@ -457,7 +464,7 @@ $('#settings-btn').addEventListener('click', async () => {
   } catch {}
   $('#engine-info').innerHTML = `
     <dt>Inference</dt><dd>${info.device === 'webgpu' ? `WebGPU (GPU) · ${info.engine === 'native' ? 'newest' : 'stable'} ONNX Runtime engine` : 'WebAssembly (CPU)'}</dd>
-    <dt>Vision model</dt><dd>MobileCLIP-S0 · Whisper tiny · Tesseract</dd>
+    <dt>Vision model</dt><dd>SigLIP 2 (multilingual) · Whisper tiny · Tesseract</dd>
     <dt>Database</dt><dd>SQLite WASM · ${st.persistent ? 'OPFS (persistent)' : 'memory (not persistent)'}</dd>
     <dt>Isolation</dt><dd>${crossOriginIsolated ? 'cross-origin isolated' : 'standard'}</dd>
     <dt>Storage</dt><dd>${quota}</dd>`;
@@ -524,6 +531,47 @@ $('#wipe').addEventListener('click', async () => {
   toast('Vault erased. Your original files were not touched.');
 });
 
+/**
+ * After the AI model changes, every item needs a new vector. They are rebuilt here from the
+ * stored previews and text (no folder access needed), with progress in the status panel.
+ */
+let reembedding = false;
+async function reembedLibrary() {
+  const stale: (Item & { body: string })[] = await db.call('staleItems');
+  if (!stale.length || reembedding) return;
+  reembedding = true;
+  let done = 0;
+  const show = () => {
+    if (indexing) return; // the import progress owns the panel
+    pg.box.hidden = false;
+    pg.why.hidden = true;
+    pg.close.hidden = true;
+    pg.title.textContent = 'Upgrading search to the new AI model';
+    if (!modelShown) pg.detail.textContent = `Re-reading ${done} of ${stale.length} items on this device`;
+    pg.bar.style.width = `${(done / stale.length) * 100}%`;
+  };
+  try {
+    for (const it of stale) {
+      show();
+      try {
+        const emb = await rebuildEmbedding(it);
+        if (emb) await db.call('repair', { id: it.id, emb });
+      } catch (err) {
+        console.warn('re-embed failed', it.name, err);
+      }
+      done++;
+      // Let results improve while it runs: refresh the map and any active search now and then.
+      if (done % 50 === 0 || done === stale.length) {
+        scheduleLayout(0);
+        if (lastResult?.active) runSearch();
+      }
+    }
+  } finally {
+    reembedding = false;
+    if (!indexing) { pg.detail.textContent = 'Done'; setTimeout(() => (pg.box.hidden = true), 2500); }
+  }
+}
+
 // ---------------- Boot ----------------
 async function boot() {
   html.dataset.view = view;
@@ -537,6 +585,9 @@ async function boot() {
   if (items.length) {
     refreshGrid();
     await relayout();
+    // After an index upgrade the concept vocabulary (cluster names, tags) is rebuilt.
+    if (!(await db.call('hasVocab'))) ensureVocab().then(relayout).catch((err) => console.warn('vocab', err));
+    reembedLibrary().catch((err) => console.warn('re-embed', err));
   }
   // Warm the text model in the background so the first search is instant.
   if (items.length) setTimeout(() => ml.call('embedTexts', { texts: ['warm up'] }).catch(() => {}), 1500);

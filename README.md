@@ -5,7 +5,7 @@ A zero-cloud semantic media vault and visual moodboard. Photos, design reference
 ## What it does
 
 - **Open a folder** (File System Access API) or drop files. The folder handle is remembered, so new and changed files are picked up incrementally on the next visit.
-- **Sees**: MobileCLIP-S0 image/text embeddings via Transformers.js, on WebGPU with an automatic WASM fallback.
+- **Sees**: SigLIP 2 (base, 256 px, multilingual) image/text embeddings via Transformers.js: the image model (4-bit weights, fp32 math) on WebGPU with an automatic WASM fallback, the text model (4-bit) on the CPU. Changing the model re-embeds the library from stored previews. Every model loaded on WebGPU must pass a known-answer test against CPU reference vectors (`src/lib/probe.ts`) before it is trusted; open `/diag.html` to compare all engines on a device.
 - **Reads**: PDF text via pdf.js; OCR (Tesseract) for screenshots, posters and scans, triggered only when CLIP thinks an image contains text.
 - **Listens**: Whisper (tiny) transcribes voice notes; the transcript is embedded into the same space.
 - **Search**: one box for meaning ("foggy mountains", "invoice from Northwind"), exact words (SQLite FTS5) and colors (`#ff6a3d`, a palette picker or the EyeDropper). Scores are hubness-corrected so photos, PDFs and voice notes rank on one scale.
