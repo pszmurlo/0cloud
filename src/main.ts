@@ -3,7 +3,7 @@ import '@fontsource-variable/jetbrains-mono';
 import './styles.css';
 import { db, ml, forgetMedia, forgetBitmap, type Item } from './lib/store';
 import {
-  addDirectoryRoot, addSessionRoot, entriesFromFiles, forgetRoot, ingest, kindOf, rootHandle, scanRoot,
+  addDirectoryRoot, addSessionRoot, entriesFromFiles, forgetRoot, ingest, kindOf, rebuildEmbedding, rootHandle, scanRoot,
   settings, saveSettings, walk, type Entry, type Progress,
 } from './lib/ingest';
 import { VOCAB, promptFor } from './lib/vocab';
@@ -464,7 +464,7 @@ $('#settings-btn').addEventListener('click', async () => {
   } catch {}
   $('#engine-info').innerHTML = `
     <dt>Inference</dt><dd>${info.device === 'webgpu' ? `WebGPU (GPU) · ${info.engine === 'native' ? 'newest' : 'stable'} ONNX Runtime engine` : 'WebAssembly (CPU)'}</dd>
-    <dt>Vision model</dt><dd>MobileCLIP-S0 · Whisper tiny · Tesseract</dd>
+    <dt>Vision model</dt><dd>SigLIP 2 (multilingual) · Whisper tiny · Tesseract</dd>
     <dt>Database</dt><dd>SQLite WASM · ${st.persistent ? 'OPFS (persistent)' : 'memory (not persistent)'}</dd>
     <dt>Isolation</dt><dd>${crossOriginIsolated ? 'cross-origin isolated' : 'standard'}</dd>
     <dt>Storage</dt><dd>${quota}</dd>`;
@@ -532,25 +532,44 @@ $('#wipe').addEventListener('click', async () => {
 });
 
 /**
- * After an index upgrade some items carry vectors from a broken engine. Voice notes are rebuilt
- * from their stored transcript right away; PDFs and scanned images need their file, so they are
- * re-indexed by the folder scan below, or by Rescan when the folder needs permission again.
+ * After the AI model changes, every item needs a new vector. They are rebuilt here from the
+ * stored previews and text (no folder access needed), with progress in the status panel.
  */
-async function repairStale() {
+let reembedding = false;
+async function reembedLibrary() {
   const stale: (Item & { body: string })[] = await db.call('staleItems');
-  if (!stale.length) return;
-  for (const it of stale) {
-    if (it.kind !== 'audio') continue;
-    const emb = await ml.call('embedLongText', { text: it.body || it.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ') });
-    if (emb) await db.call('repair', { id: it.id, emb });
+  if (!stale.length || reembedding) return;
+  reembedding = true;
+  let done = 0;
+  const show = () => {
+    if (indexing) return; // the import progress owns the panel
+    pg.box.hidden = false;
+    pg.why.hidden = true;
+    pg.close.hidden = true;
+    pg.title.textContent = 'Upgrading search to the new AI model';
+    if (!modelShown) pg.detail.textContent = `Re-reading ${done} of ${stale.length} items on this device`;
+    pg.bar.style.width = `${(done / stale.length) * 100}%`;
+  };
+  try {
+    for (const it of stale) {
+      show();
+      try {
+        const emb = await rebuildEmbedding(it);
+        if (emb) await db.call('repair', { id: it.id, emb });
+      } catch (err) {
+        console.warn('re-embed failed', it.name, err);
+      }
+      done++;
+      // Let results improve while it runs: refresh the map and any active search now and then.
+      if (done % 50 === 0 || done === stale.length) {
+        scheduleLayout(0);
+        if (lastResult?.active) runSearch();
+      }
+    }
+  } finally {
+    reembedding = false;
+    if (!indexing) { pg.detail.textContent = 'Done'; setTimeout(() => (pg.box.hidden = true), 2500); }
   }
-  if (lastResult?.active) runSearch();
-  // Give the folder scan a moment to pick the rest up, then say what is left.
-  const waitIdle = () => new Promise<void>((r) => { const t = () => (indexing ? setTimeout(t, 1000) : r()); setTimeout(t, 4000); });
-  await waitIdle();
-  const left: Item[] = await db.call('staleItems');
-  if (left.length)
-    toast(`Search got more accurate. ${left.length} PDF${left.length > 1 ? 's' : ''} or scanned image${left.length > 1 ? 's' : ''} need to be read again: open Folders and press Rescan.`, 10000);
 }
 
 // ---------------- Boot ----------------
@@ -568,7 +587,7 @@ async function boot() {
     await relayout();
     // After an index upgrade the concept vocabulary (cluster names, tags) is rebuilt.
     if (!(await db.call('hasVocab'))) ensureVocab().then(relayout).catch((err) => console.warn('vocab', err));
-    repairStale().catch((err) => console.warn('repair', err));
+    reembedLibrary().catch((err) => console.warn('re-embed', err));
   }
   // Warm the text model in the background so the first search is instant.
   if (items.length) setTimeout(() => ml.call('embedTexts', { texts: ['warm up'] }).catch(() => {}), 1500);

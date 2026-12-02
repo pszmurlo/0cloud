@@ -84,6 +84,15 @@ function dir() {
   return mediaDir;
 }
 
+/** The stored preview (or thumbnail) of an item, as a Blob. */
+export async function mediaBlob(id: number): Promise<Blob | null> {
+  const d = await dir();
+  for (const v of ['p', 't']) {
+    try { return await (await d.getFileHandle(`${id}.${v}`)).getFile(); } catch {}
+  }
+  return null;
+}
+
 export function mediaUrl(id: number, variant: 't' | 'p' = 't'): Promise<string | null> {
   const key = `${id}.${variant}`;
   let p = urlCache.get(key);

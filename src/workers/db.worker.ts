@@ -3,6 +3,7 @@
 // color index, FTS5 full-text, layout + clustering for the constellation canvas.
 import sqlite3InitModule from '@sqlite.org/sqlite-wasm';
 import { expose, emit, transfer } from '../lib/rpc';
+import { INDEX_KEY } from '../lib/models';
 import { colorTermScore, colorTermsIn, hexToOklab, labDist, type Swatch } from '../lib/color';
 
 let db: any;
@@ -81,30 +82,21 @@ async function open() {
 }
 
 /**
- * Bump when stored embeddings must be recomputed.
- * 2: the 8-bit text model returned garbage on ORT's JSEP WebGPU engine, so text-derived vectors
- *    (concept vocabulary, PDFs, voice notes, OCR'd images) indexed before that fix are wrong.
- *    Photo vectors were fine and are kept.
+ * Vectors from different models (or from a broken engine) can't be compared, so when the model
+ * changes (INDEX_KEY) every stored vector and the concept vocabulary are dropped. Items keep
+ * their thumbnails, previews and text, and the app re-embeds them from those in the background
+ * (see reembedLibrary in main.ts): no folder access needed. Until then they still show, they
+ * just don't rank in meaning searches.
  */
-const INDEX_VERSION = 2;
-let staleIds = new Set<number>();
+const staleIds = new Set<number>();
 function migrateIndex() {
-  const v = Number(db.selectValue(`SELECT v FROM meta WHERE k='index_version'`) ?? 1);
-  if (v < 2) {
-    db.exec(`DELETE FROM meta WHERE k='vocab'`);
-    // A negative mtime marks the item stale: it no longer matches the file, so the next scan of
-    // its folder indexes it again, and repair() can restore it when the vector is rebuilt in place.
-    const ids: number[] = db.selectValues(`SELECT id FROM items WHERE status='done' AND mtime > 0 AND (kind <> 'image' OR length(coalesce(body,'')) > 0)`);
-    db.exec('BEGIN');
-    for (const id of ids) {
-      db.exec({ sql: `UPDATE items SET mtime=-mtime WHERE id=?`, bind: [id] });
-      const r = items.get(id);
-      if (r) r.mtime = -r.mtime;
-    }
-    db.exec('COMMIT');
+  const key = db.selectValue(`SELECT v FROM meta WHERE k='index_key'`);
+  if (key !== INDEX_KEY) {
+    db.exec(`DELETE FROM meta WHERE k='vocab'; UPDATE items SET emb=NULL`);
+    embs.clear();
+    db.exec({ sql: `INSERT OR REPLACE INTO meta(k, v) VALUES('index_key', ?)`, bind: [INDEX_KEY] });
   }
-  if (v < INDEX_VERSION) db.exec({ sql: `INSERT OR REPLACE INTO meta(k, v) VALUES('index_version', ?)`, bind: [INDEX_VERSION] });
-  staleIds = new Set(db.selectValues(`SELECT id FROM items WHERE status='done' AND mtime < 0`));
+  for (const r of items.values()) if (r.status === 'done' && !embs.has(r.id)) staleIds.add(r.id);
 }
 
 const toF32 = (u8: Uint8Array) => new Float32Array(u8.slice().buffer);
@@ -159,7 +151,7 @@ function tagsFor(e: Float32Array, n = 4) {
   if (!vocab) return [];
   const scored = vocab.words.map((w, i) => ({ w, s: dot(e, vocab!.vecs[i]) })).sort((a, b) => b.s - a.s);
   const top = scored[0].s;
-  return scored.filter((x) => x.s > top - 0.035).slice(0, n).map((x) => x.w);
+  return scored.filter((x) => x.s > top - 0.022).slice(0, n).map((x) => x.w);
 }
 
 // ---------- Search ----------
@@ -516,17 +508,15 @@ expose({
     return { ...r, body, tags: e ? tagsFor(e) : [] };
   },
 
-  /** Items indexed with a broken engine that still need their files read again. */
-  staleItems: () => [...staleIds].map((id) => {
+  /** Indexed items whose vector must be rebuilt (after a model change). */
+  staleItems: () => [...staleIds].filter((id) => items.has(id)).map((id) => {
     const r = items.get(id)!;
     return { ...r, body: db.selectValue(`SELECT body FROM items WHERE id=?`, [id]) ?? '' };
   }),
-  /** Replace a stale item's vector in place (when it can be rebuilt without the file). */
+  /** Store a stale item's rebuilt vector. */
   repair({ id, emb }: { id: number; emb: Float32Array }) {
-    const r = items.get(id);
-    if (!r || !staleIds.has(id)) return false;
-    r.mtime = Math.abs(r.mtime);
-    db.exec({ sql: `UPDATE items SET emb=?, mtime=? WHERE id=?`, bind: [toU8(emb), r.mtime, id] });
+    if (!items.has(id) || !staleIds.has(id)) return false;
+    db.exec({ sql: `UPDATE items SET emb=? WHERE id=?`, bind: [toU8(emb), id] });
     embs.set(id, emb);
     hub.delete(id);
     staleIds.delete(id);
