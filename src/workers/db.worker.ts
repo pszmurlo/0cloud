@@ -3,7 +3,7 @@
 // color index, FTS5 full-text, layout + clustering for the constellation canvas.
 import sqlite3InitModule from '@sqlite.org/sqlite-wasm';
 import { expose, emit, transfer } from '../lib/rpc';
-import { hexToOklab, labDist, type Swatch } from '../lib/color';
+import { colorTermScore, colorTermsIn, hexToOklab, labDist, type Swatch } from '../lib/color';
 
 let db: any;
 let persistent = false;
@@ -75,8 +75,36 @@ async function open() {
     r.hasBody = !!r.hasBody;
     items.set(r.id, r as ItemRow);
   }
+  migrateIndex();
   const v = db.selectValue(`SELECT v FROM meta WHERE k='vocab'`);
   if (v) vocab = unpackVocab(v);
+}
+
+/**
+ * Bump when stored embeddings must be recomputed.
+ * 2: the 8-bit text model returned garbage on ORT's JSEP WebGPU engine, so text-derived vectors
+ *    (concept vocabulary, PDFs, voice notes, OCR'd images) indexed before that fix are wrong.
+ *    Photo vectors were fine and are kept.
+ */
+const INDEX_VERSION = 2;
+let staleIds = new Set<number>();
+function migrateIndex() {
+  const v = Number(db.selectValue(`SELECT v FROM meta WHERE k='index_version'`) ?? 1);
+  if (v < 2) {
+    db.exec(`DELETE FROM meta WHERE k='vocab'`);
+    // A negative mtime marks the item stale: it no longer matches the file, so the next scan of
+    // its folder indexes it again, and repair() can restore it when the vector is rebuilt in place.
+    const ids: number[] = db.selectValues(`SELECT id FROM items WHERE status='done' AND mtime > 0 AND (kind <> 'image' OR length(coalesce(body,'')) > 0)`);
+    db.exec('BEGIN');
+    for (const id of ids) {
+      db.exec({ sql: `UPDATE items SET mtime=-mtime WHERE id=?`, bind: [id] });
+      const r = items.get(id);
+      if (r) r.mtime = -r.mtime;
+    }
+    db.exec('COMMIT');
+  }
+  if (v < INDEX_VERSION) db.exec({ sql: `INSERT OR REPLACE INTO meta(k, v) VALUES('index_version', ?)`, bind: [INDEX_VERSION] });
+  staleIds = new Set(db.selectValues(`SELECT id FROM items WHERE status='done' AND mtime < 0`));
 }
 
 const toF32 = (u8: Uint8Array) => new Float32Array(u8.slice().buffer);
@@ -193,7 +221,18 @@ function search(a: SearchArgs) {
     }
   }
 
-  // 3. Dominant colour proximity in OKLab.
+  // 3. Colour words in the query ("red dress"): CLIP is weak at colour, so they also score
+  //    the dominant palette. Lighter than an explicit #colour, so meaning still leads.
+  if (q && a.text && a.similarTo == null) {
+    const terms = colorTermsIn(a.text);
+    if (terms.length)
+      for (const r of pool) {
+        const s = terms.reduce((m, t) => m + colorTermScore(t, r.palette), 0) / terms.length;
+        score.set(r.id, score.get(r.id)! + s * 1.5);
+      }
+  }
+
+  // 4. Dominant colour proximity in OKLab.
   if (a.color) {
     active = true;
     const target = hexToOklab(a.color);
@@ -454,6 +493,7 @@ expose({
     Object.assign(r, { width: a.width ?? 0, height: a.height ?? 0, duration: a.duration ?? 0, pages: a.pages ?? 0, palette: a.palette ?? [], status: 'done', hasBody: !!a.body });
     if (a.emb) embs.set(a.id, a.emb);
     hub.delete(a.id);
+    staleIds.delete(a.id);
     return r;
   },
 
@@ -474,6 +514,23 @@ expose({
     const body = db.selectValue(`SELECT body FROM items WHERE id=?`, [id]) ?? '';
     const e = embs.get(id);
     return { ...r, body, tags: e ? tagsFor(e) : [] };
+  },
+
+  /** Items indexed with a broken engine that still need their files read again. */
+  staleItems: () => [...staleIds].map((id) => {
+    const r = items.get(id)!;
+    return { ...r, body: db.selectValue(`SELECT body FROM items WHERE id=?`, [id]) ?? '' };
+  }),
+  /** Replace a stale item's vector in place (when it can be rebuilt without the file). */
+  repair({ id, emb }: { id: number; emb: Float32Array }) {
+    const r = items.get(id);
+    if (!r || !staleIds.has(id)) return false;
+    r.mtime = Math.abs(r.mtime);
+    db.exec({ sql: `UPDATE items SET emb=?, mtime=? WHERE id=?`, bind: [toU8(emb), r.mtime, id] });
+    embs.set(id, emb);
+    hub.delete(id);
+    staleIds.delete(id);
+    return true;
   },
 
   hasVocab: () => !!vocab,

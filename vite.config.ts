@@ -50,7 +50,12 @@ export default defineConfig({
   preview: { headers: isolationHeaders },
   optimizeDeps: { exclude: ['@sqlite.org/sqlite-wasm', '@huggingface/transformers'] },
   worker: { format: 'es', plugins: () => [ortEngines, dropOrtWasm] },
-  build: { target: 'es2022', chunkSizeWarningLimit: 4000 },
+  build: {
+    target: 'es2022',
+    chunkSizeWarningLimit: 4000,
+    // diag.html: engine diagnostics page (compares every AI engine on this device).
+    rollupOptions: { input: { main: 'index.html', diag: 'diag.html' } },
+  },
   plugins: [
     dropOrtWasm,
     VitePWA({

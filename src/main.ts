@@ -257,6 +257,12 @@ ml.on('device', (d) => {
     el.title += `. WebGPU failed: ${d.reason}`;
   }
 });
+// One model failed its known-answer test on WebGPU and runs on the CPU; the rest stay on the GPU.
+const cpuModels = new Map<string, string>();
+ml.on('model-device', (d) => {
+  cpuModels.set(d.model, d.reason);
+  setEngine('webgpu', d.engine);
+});
 function setEngine(device: string, engine: string = ml.engine) {
   const el = $('#st-engine');
   el.textContent = device === 'webgpu' ? 'WebGPU' : 'WASM';
@@ -264,6 +270,7 @@ function setEngine(device: string, engine: string = ml.engine) {
   el.title = device === 'webgpu'
     ? `AI runs on your GPU (${engine === 'native' ? 'newest ONNX Runtime WebGPU engine' : 'stable ONNX Runtime WebGPU engine'})`
     : 'AI runs on your CPU (WebGPU unavailable)';
+  if (device === 'webgpu') for (const [model, reason] of cpuModels) el.title += `. The ${model} runs on the CPU: ${reason}`;
 }
 
 function failSummary(p: Progress) {
@@ -524,6 +531,28 @@ $('#wipe').addEventListener('click', async () => {
   toast('Vault erased. Your original files were not touched.');
 });
 
+/**
+ * After an index upgrade some items carry vectors from a broken engine. Voice notes are rebuilt
+ * from their stored transcript right away; PDFs and scanned images need their file, so they are
+ * re-indexed by the folder scan below, or by Rescan when the folder needs permission again.
+ */
+async function repairStale() {
+  const stale: (Item & { body: string })[] = await db.call('staleItems');
+  if (!stale.length) return;
+  for (const it of stale) {
+    if (it.kind !== 'audio') continue;
+    const emb = await ml.call('embedLongText', { text: it.body || it.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ') });
+    if (emb) await db.call('repair', { id: it.id, emb });
+  }
+  if (lastResult?.active) runSearch();
+  // Give the folder scan a moment to pick the rest up, then say what is left.
+  const waitIdle = () => new Promise<void>((r) => { const t = () => (indexing ? setTimeout(t, 1000) : r()); setTimeout(t, 4000); });
+  await waitIdle();
+  const left: Item[] = await db.call('staleItems');
+  if (left.length)
+    toast(`Search got more accurate. ${left.length} PDF${left.length > 1 ? 's' : ''} or scanned image${left.length > 1 ? 's' : ''} need to be read again: open Folders and press Rescan.`, 10000);
+}
+
 // ---------------- Boot ----------------
 async function boot() {
   html.dataset.view = view;
@@ -537,6 +566,9 @@ async function boot() {
   if (items.length) {
     refreshGrid();
     await relayout();
+    // After an index upgrade the concept vocabulary (cluster names, tags) is rebuilt.
+    if (!(await db.call('hasVocab'))) ensureVocab().then(relayout).catch((err) => console.warn('vocab', err));
+    repairStale().catch((err) => console.warn('repair', err));
   }
   // Warm the text model in the background so the first search is instant.
   if (items.length) setTimeout(() => ml.call('embedTexts', { texts: ['warm up'] }).catch(() => {}), 1500);
