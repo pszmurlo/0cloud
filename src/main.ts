@@ -224,7 +224,9 @@ function clearColor() {
 $('#search-color button').addEventListener('click', () => { clearColor(); runSearch(); });
 
 // ---------------- Status / progress ----------------
-const pg = { box: $('#st-progress'), title: $('#pg-title'), detail: $('#pg-detail'), bar: $('#pg-bar') };
+const pg = { box: $('#st-progress'), title: $('#pg-title'), detail: $('#pg-detail'), bar: $('#pg-bar'), why: $('#pg-why'), close: $('#pg-close') };
+let lastErrors: { name: string; reason: string }[] = [];
+pg.close.addEventListener('click', () => { pg.box.hidden = true; });
 const modelBytes = new Map<string, { loaded: number; total: number }>();
 let modelShown = false;
 ml.on('model-progress', (p) => {
@@ -243,18 +245,52 @@ ml.on('model-progress', (p) => {
   }
   modelShown = !done;
 });
-ml.on('device', (d) => setEngine(d.device));
-function setEngine(device: string) {
+ml.on('device', (d) => {
+  setEngine(d.device, d.engine);
+  if (!d.reason) return;
+  const el = $('#st-engine');
+  if (d.device === 'webgpu') {
+    toast('The newest WebGPU engine failed on this GPU, so the AI switched to the stable WebGPU engine.', 7000);
+    el.title += `. The newest engine failed: ${d.reason}`;
+  } else {
+    toast('WebGPU failed on this device, so the AI switched to the CPU (WASM). Indexing continues, just a bit slower.', 7000);
+    el.title += `. WebGPU failed: ${d.reason}`;
+  }
+});
+function setEngine(device: string, engine: string = ml.engine) {
   const el = $('#st-engine');
   el.textContent = device === 'webgpu' ? 'WebGPU' : 'WASM';
   el.className = `pill engine ${device}`;
-  el.title = device === 'webgpu' ? 'AI runs on your GPU' : 'AI runs on your CPU (WebGPU unavailable)';
+  el.title = device === 'webgpu'
+    ? `AI runs on your GPU (${engine === 'native' ? 'newest ONNX Runtime WebGPU engine' : 'stable ONNX Runtime WebGPU engine'})`
+    : 'AI runs on your CPU (WebGPU unavailable)';
+}
+
+function failSummary(p: Progress) {
+  const reasons = new Set(p.errors.map((e) => e.reason));
+  return reasons.size === 1 ? `${p.failed} could not be read: ${[...reasons][0]}` : `${p.failed} could not be read`;
 }
 
 function onProgress(p: Progress) {
   pg.box.hidden = false;
+  lastErrors = p.errors;
+  const finished = p.done >= p.total && !p.current;
+  pg.why.hidden = !p.errors.length;
+  pg.close.hidden = !(finished && p.errors.length);
+  if (p.errors.length) {
+    const list = $('#fail-list');
+    list.replaceChildren(...p.errors.map((e) => {
+      const li = document.createElement('li');
+      const b = document.createElement('b');
+      b.textContent = e.name;
+      const sp = document.createElement('span');
+      sp.textContent = e.reason;
+      li.append(b, sp);
+      return li;
+    }));
+  }
   pg.title.textContent = p.done < p.total ? `Indexing ${p.done + 1} of ${p.total}` : `Indexed ${p.total - p.skipped - p.failed} new`;
-  if (!modelShown) pg.detail.textContent = p.current ? `${p.stage ?? 'Reading'} · ${p.current}` : p.failed ? `${p.failed} could not be read` : 'Done';
+  if (!modelShown) pg.detail.textContent = p.current ? `${p.stage ?? 'Reading'} · ${p.current}` : p.failed ? failSummary(p) : 'Done';
   pg.bar.style.width = `${(p.done / Math.max(1, p.total)) * 100}%`;
 }
 
@@ -314,7 +350,8 @@ async function runIngest(entries: Entry[]) {
     await relayout();
     if (query.text || query.color || query.similarTo != null) runSearch(); else refreshGrid();
     updateEmpty();
-    setTimeout(() => (pg.box.hidden = true), 2500);
+    // Keep the summary up when something failed, so the reasons stay one click away.
+    if (!lastErrors.length) setTimeout(() => (pg.box.hidden = true), 2500);
   }
 }
 let gridSoon = 0;
@@ -419,7 +456,7 @@ $('#settings-btn').addEventListener('click', async () => {
     quota = `${((q.usage ?? 0) / 1e6).toFixed(0)} MB used`;
   } catch {}
   $('#engine-info').innerHTML = `
-    <dt>Inference</dt><dd>${info.device === 'webgpu' ? 'WebGPU (GPU)' : 'WebAssembly (CPU)'}</dd>
+    <dt>Inference</dt><dd>${info.device === 'webgpu' ? `WebGPU (GPU) · ${info.engine === 'native' ? 'newest' : 'stable'} ONNX Runtime engine` : 'WebAssembly (CPU)'}</dd>
     <dt>Vision model</dt><dd>MobileCLIP-S0 · Whisper tiny · Tesseract</dd>
     <dt>Database</dt><dd>SQLite WASM · ${st.persistent ? 'OPFS (persistent)' : 'memory (not persistent)'}</dd>
     <dt>Isolation</dt><dd>${crossOriginIsolated ? 'cross-origin isolated' : 'standard'}</dd>
@@ -492,7 +529,7 @@ async function boot() {
   html.dataset.view = view;
   setView(view);
   const [opened, info] = await Promise.all([db.call('open'), ml.call('init')]);
-  setEngine(info.device);
+  setEngine(info.device, info.engine);
   if (!opened.persistent) toast('This browser cannot persist the vault (no OPFS). It will reset when you close the tab.', 7000);
   try { await navigator.storage.persist?.(); } catch {}
   items = await db.call('items');

@@ -78,10 +78,18 @@
         <span class="pill" id="st-engine">Engine starting…</span>
         <span class="pill" id="st-count"></span>
         <div class="progress" id="st-progress" hidden>
-          <div class="progress-text"><b id="pg-title">Indexing</b><span id="pg-detail"></span></div>
+          <div class="progress-text">
+            <b id="pg-title">Indexing</b>
+            <span class="pg-row"><span id="pg-detail"></span><button type="button" class="pg-why" id="pg-why" popovertarget="fail-pop" hidden>See why</button><button type="button" class="pg-why" id="pg-close" hidden aria-label="Dismiss">Dismiss</button></span>
+          </div>
           <div class="progress-bar"><i id="pg-bar"></i></div>
         </div>
       </footer>
+    </div>
+
+    <div id="fail-pop" popover>
+      <h3>Couldn’t index these files</h3>
+      <ul id="fail-list"></ul>
     </div>
 
     <div id="color-pop" popover>

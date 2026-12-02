@@ -29,6 +29,13 @@ export class RpcClient {
     });
   }
 
+  /** Stop the worker; calls still waiting are rejected with `reason`. */
+  dispose(reason: string) {
+    this.worker.terminate();
+    for (const p of this.pending.values()) p.reject(new Error(reason));
+    this.pending.clear();
+  }
+
   on(event: string, fn: (data: any) => void) {
     if (!this.listeners.has(event)) this.listeners.set(event, new Set());
     this.listeners.get(event)!.add(fn);
