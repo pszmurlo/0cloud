@@ -185,6 +185,24 @@ export class Inspector {
 
     this.el.querySelector('.insp-close')!.addEventListener('click', () => this.close());
     this.el.querySelector('.insp-backdrop')!.addEventListener('click', () => this.close());
+    // Touch: swipe sideways on the image for the previous/next item, swipe down to close.
+    const stage = this.el.querySelector<HTMLElement>('.insp-stage')!;
+    let start: { x: number; y: number; t: number } | null = null;
+    stage.addEventListener('pointerdown', (e) => { if (e.pointerType === 'touch' && e.isPrimary) start = { x: e.clientX, y: e.clientY, t: e.timeStamp }; });
+    stage.addEventListener('pointercancel', () => { start = null; });
+    stage.addEventListener('pointerup', (e) => {
+      if (!start || !e.isPrimary) return;
+      const dx = e.clientX - start.x, dy = e.clientY - start.y, fast = e.timeStamp - start.t < 600;
+      start = null;
+      if (!fast) return;
+      if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+        const n = this.opts.neighbours(d.id);
+        const id = dx < 0 ? n.next : n.prev;
+        if (id != null) this.swap(id);
+      } else if (dy > 80 && Math.abs(dy) > Math.abs(dx) * 1.5 && this.el.scrollTop <= 0) {
+        this.close();
+      }
+    });
     this.el.querySelectorAll<HTMLElement>('.swatch').forEach((b) => b.addEventListener('click', () => { this.close(); this.opts.onSearchColor(b.dataset.hex!); }));
     this.el.querySelectorAll<HTMLElement>('.chip').forEach((b) => b.addEventListener('click', () => { this.close(); this.opts.onSearchText(b.dataset.q!); }));
     this.el.querySelector('.copy-text')?.addEventListener('click', (e) => {

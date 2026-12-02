@@ -47,11 +47,14 @@ export class Masonry {
 
   private layout() {
     this.width = this.el.clientWidth;
-    const gap = 14, pad = 24;
+    // Phones: 16px gutters and tighter gaps. Start below the floating bar, whatever the safe-area inset.
+    const phone = this.width < 640;
+    const gap = phone ? 10 : 14, pad = phone ? 16 : 24;
     const avail = Math.max(200, this.width - pad * 2);
     const cols = Math.max(2, Math.round(avail / 260));
     const cw = (avail - gap * (cols - 1)) / cols;
-    const heights = new Array(cols).fill(pad + 76);
+    const barBottom = document.querySelector('.bar')?.getBoundingClientRect().bottom ?? 68;
+    const heights = new Array(cols).fill(barBottom + (phone ? 12 : 32));
     this.slots = this.order.map((item) => {
       const ar = item.width && item.height ? item.height / item.width : 1;
       const h = Math.min(cw * 2.2, Math.max(cw * 0.45, cw * ar));

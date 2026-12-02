@@ -62,6 +62,9 @@ export class Constellation {
     this.canvas.height = Math.round(r.height * this.dpr);
     this.canvas.style.width = r.width + 'px';
     this.canvas.style.height = r.height + 'px';
+    // Resizing the canvas clears it. Redraw (and refit unless the user has framed it themselves), so
+    // rotating a phone or Safari's toolbar collapsing doesn't leave a blank map.
+    if (this.nodes?.length) { if (!this.userMoved) this.fit(true); else this.start(); }
   }
 
   private makeNode(item: Item, x: number, y: number, c: number): Node {
@@ -171,7 +174,9 @@ export class Constellation {
       x0 = Math.min(x0, n.hx - n.w); x1 = Math.max(x1, n.hx + n.w);
       y0 = Math.min(y0, n.hy - n.h); y1 = Math.max(y1, n.hy + n.h);
     }
-    const z = Math.min(1.6, Math.max(0.08, Math.min(this.W / (x1 - x0 + 160), (this.H - 120) / (y1 - y0 + 160))));
+    // Phones: tighter margins so the cloud fills the screen; leave room for the top bar and bottom dock.
+    const m = this.W < 640 ? 40 : 160, chrome = this.W < 640 ? 200 : 120;
+    const z = Math.min(1.6, Math.max(0.08, Math.min(this.W / (x1 - x0 + m), (this.H - chrome) / (y1 - y0 + m))));
     this.camT = { x: (x0 + x1) / 2, y: (y0 + y1) / 2 + 20 / z, z };
     if (instant) this.cam = { ...this.camT };
     this.start();
