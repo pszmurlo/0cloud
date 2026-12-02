@@ -92,6 +92,10 @@ export default defineConfig({
         globPatterns: ['**/*.{js,css,html,svg,png,woff2,wasm,mjs}'],
         maximumFileSizeToCacheInBytes: 24 * 1024 * 1024,
         navigateFallback: 'index.html',
+        // Take over as soon as a new version is installed, so fixes reach open tabs on reload
+        // instead of waiting until every 0Cloud tab is closed.
+        skipWaiting: true,
+        clientsClaim: true,
         runtimeCaching: [
           {
             // ONNX Runtime + tesseract engine binaries (code only, never your data).

@@ -559,4 +559,11 @@ boot().catch((err) => {
 // ---------------- PWA ----------------
 if ('serviceWorker' in navigator && import.meta.env.PROD) {
   import('virtual:pwa-register').then(({ registerSW }) => registerSW({ immediate: true })).catch(() => {});
+  // A new version took control: reload into it, but never in the middle of indexing.
+  const hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController) return;
+    const reload = () => (indexing ? setTimeout(reload, 2000) : location.reload());
+    reload();
+  });
 }
