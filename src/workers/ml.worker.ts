@@ -209,7 +209,7 @@ async function processImage({ blob, wantEmbedding = true }: { blob: Blob; wantEm
     bmp = await createImageBitmap(blob);
   } catch {
     const t = blob.type || 'this format';
-    throw new Error(/hei[cf]/i.test(t) ? 'HEIC images can\'t be decoded by this browser' : `the browser can't decode ${t}`);
+    throw new Error(/hei[cf]/i.test(t) ? 'HEIC images can\'t be decoded by this browser' : `the file is damaged or this browser can't decode ${t}`);
   }
   const { width: W, height: H } = bmp;
 
