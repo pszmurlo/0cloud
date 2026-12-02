@@ -26,6 +26,7 @@ if (engine === 'jsep') {
 /** Network errors are not the engine's fault; everything else on WebGPU is. */
 const engineFailure = (err: any) => {
   const msg = String(err?.message ?? err);
+  if (msg.startsWith(ENGINE_FAILED)) return err;
   if (/fetch|network|load failed|\b40[34]\b/i.test(msg)) return err;
   return new Error(`${ENGINE_FAILED} ${msg}`);
 };
